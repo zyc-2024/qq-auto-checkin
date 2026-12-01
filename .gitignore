@@ -12,7 +12,7 @@ snowcat/.git/
 downloads/
 llbot/
 tools/
-napcat/
+# napcat/
 
 # 旧 NapCat 账号配置（含 token）
 napcat/config/onebot11_*.json
