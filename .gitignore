@@ -1,0 +1,23 @@
+# 运行时生成
+logs/
+__pycache__/
+*.pyc
+.qqcheck.lock
+config.json
+groups_all.json
+
+# 第三方运行时 / 下载产物（体积大）
+snowcat_runtime/
+snowcat/.git/
+downloads/
+llbot/
+tools/
+napcat/
+
+# 旧 NapCat 账号配置（含 token）
+napcat/config/onebot11_*.json
+napcat/config/webui.json
+napcat/config/napcat.json
+napcat/config/quick_login.txt
+snowcat_runtime/Files/config/onebot11_*.json
+snowcat_runtime/Files/config/webui.json
