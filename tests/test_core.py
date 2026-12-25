@@ -7,8 +7,10 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -30,6 +32,10 @@ class FakeOneBot:
         self.fail_group_ids = fail_group_ids or set()
         self.fail_sign = fail_sign
         self.fail_private_ids = fail_private_ids or set()
+        # 测试用的额外行为：延迟响应（模拟读超时）、按顺序返回指定 payload、签到列表为空
+        self.delay_actions: dict[str, float] = {}
+        self.scripted_payloads: dict[str, list[dict]] = {}
+        self.signed_list_empty = False
         self._lock = threading.Lock()
         fake = self
 
@@ -43,6 +49,11 @@ class FakeOneBot:
                 action = self.path.lstrip("/")
                 with fake._lock:
                     fake.requests.append((action, body))
+                    queue = fake.scripted_payloads.get(action)
+                    special = queue.pop(0) if queue else None
+                    delay = fake.delay_actions.get(action, 0)
+                if delay:
+                    time.sleep(delay)
 
                 if action == "get_login_info":
                     payload = {"status": "ok", "retcode": 0, "data": {"user_id": 1, "nickname": "tester"}}
@@ -62,6 +73,8 @@ class FakeOneBot:
                     group_id = int(body.get("group_id", 0))
                     if group_id in fake.fail_group_ids:
                         payload = {"status": "failed", "retcode": 100, "msg": "mock sign list failure"}
+                    elif fake.signed_list_empty:
+                        payload = {"status": "ok", "retcode": 0, "data": []}
                     else:
                         now_ts = int(datetime.now(app.CN_TZ).timestamp())
                         payload = {
@@ -92,12 +105,17 @@ class FakeOneBot:
                     else:
                         payload = {"status": "ok", "retcode": 0, "data": {"message_id": len(fake.requests)}}
 
+                if special is not None:
+                    payload = special
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except OSError:
+                    pass  # 客户端已经超时断开
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -148,6 +166,20 @@ def make_config(base_url: str):
     return cfg
 
 
+def event_checker_failure(result: int) -> dict:
+    """NapCat 的 EventChecker Failed 响应（QQ 内核 result 码）。"""
+    return {
+        "status": "failed",
+        "retcode": 200,
+        "data": None,
+        "message": (
+            "EventChecker Failed: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+            "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:\n"
+            "{\n    \"result\": %d,\n    \"errMsg\": \"\"\n}\n" % result
+        ),
+    }
+
+
 class OneBotClientTests(unittest.TestCase):
     def setUp(self):
         self.fake = FakeOneBot()
@@ -172,6 +204,29 @@ class OneBotClientTests(unittest.TestCase):
         client = app.OneBotClient(cfg)
         with self.assertRaises(app.OneBotConnectionError):
             client.get_login_info()
+
+    def test_read_timeout_raises_timeout_error(self):
+        cfg = make_config(self.fake.base_url).onebot
+        cfg.timeout_seconds = 0.15
+        self.fake.delay_actions["get_login_info"] = 0.4
+        client = app.OneBotClient(cfg)
+        with self.assertRaises(app.OneBotTimeoutError) as caught:
+            client.get_login_info()
+        self.assertNotIsInstance(caught.exception, app.OneBotConnectionError)
+        self.assertTrue(app.is_ambiguous_send_error(caught.exception))
+
+    def test_loopback_call_ignores_system_proxy(self):
+        # 系统代理（如 Veee）把 127.0.0.1 也交给代理，会出现 HTTP 503/超时。
+        # OneBot 客户端必须绕过代理，直连本机 NapCat。
+        import os
+        import unittest.mock
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"},
+        ):
+            info = self.client.get_login_info()
+        self.assertIsInstance(info, dict)
 
 
 class NotifierTests(unittest.TestCase):
@@ -245,6 +300,104 @@ class NotifierTests(unittest.TestCase):
         self.assertTrue(report.ok)
         self.assertEqual(len(self.fake.sent()), 5)  # 4 条成功 + 1 次失败尝试
 
+    def test_ambiguous_120_receipt_is_not_retried(self):
+        self.fake.scripted_payloads["send_group_msg"] = [event_checker_failure(120)]
+        report = app.Notifier(self.cfg, self.client).send_all()
+        # 第一条「早」回执异常但可能已经送达，不能再重试，否则群里会收到重复消息
+        self.assertEqual([t for g, t in self.fake.sent() if g == 1126608630], ["早", "泡"])
+        self.assertFalse(report.groups[1126608630])
+        self.assertTrue(report.groups[222222222])
+
+    def test_napcat_send_timeout_is_not_retried(self):
+        self.fake.scripted_payloads["send_group_msg"] = [{
+            "status": "failed",
+            "retcode": 1200,
+            "data": None,
+            "message": (
+                "Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+                "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:\n"
+                "{\n    \"result\": 0,\n    \"errMsg\": \"\"\n}\n"
+            ),
+        }]
+        report = app.Notifier(self.cfg, self.client).send_all()
+        self.assertEqual([t for g, t in self.fake.sent() if g == 1126608630], ["早", "泡"])
+        self.assertFalse(report.groups[1126608630])
+        self.assertTrue(report.groups[222222222])
+
+    def test_removed_from_group_result_is_not_retried(self):
+        self.fake.scripted_payloads["send_group_msg"] = [event_checker_failure(110)]
+        report = app.Notifier(self.cfg, self.client).send_all()
+        self.assertEqual([t for g, t in self.fake.sent() if g == 1126608630], ["早", "泡"])
+        self.assertFalse(report.groups[1126608630])
+
+    def test_session_invalid_1006514_stops_all_remaining_sends(self):
+        # QQ 会话失效时 NapCat 仍可能把 online 报成 true；出现 1006514 后本轮必须立即停手，
+        # 不能再对后续群、联系人逐个重试 4 次。
+        self.fake.scripted_payloads["send_group_msg"] = [event_checker_failure(1006514)]
+        report = app.Notifier(self.cfg, self.client).send_all()
+        self.assertEqual(self.fake.sent(), [(1126608630, "早")])
+        self.assertFalse(any(report.groups.values()))
+        self.assertFalse(any(report.contacts.values()))
+        self.assertEqual(
+            [gid for gid, _ in self.fake.sent()],
+            [1126608630],
+        )
+
+    def test_consecutive_result0_timeouts_count_towards_streak(self):
+        # 这次故障：8 条 "QQ 回执异常"（EventRet result=0）后出现 1006514。
+        # result=0 的发送超时此前没有计入连续失败，导致一直发到会话彻底失效。
+        self.fake.scripted_payloads["send_group_msg"] = [event_checker_failure(0)] * 3
+        notifier = app.Notifier(self.cfg, self.client, sleep=lambda seconds: None)
+        report = notifier.send_all()
+        sends = [body["group_id"] for action, body in self.fake.requests if action == "send_group_msg"]
+        self.assertEqual(sends, [1126608630, 1126608630, 222222222])
+        self.assertFalse(any(report.groups.values()))
+        self.assertFalse(any(report.contacts.values()))
+
+    def test_session_invalid_during_sign_stops_everything(self):
+        self.fake.scripted_payloads["send_group_sign"] = [event_checker_failure(1006514)]
+        report = app.Notifier(self.cfg, self.client, sleep=lambda seconds: None).send_all()
+        self.assertEqual(self.fake.sent(), [])
+        signs = [action for action, _ in self.fake.requests if action == "send_group_sign"]
+        self.assertEqual(len(signs), 1)
+        self.assertFalse(any(report.groups.values()))
+
+    def test_send_timeout_streak_fails_fast(self):
+        self.cfg.onebot.timeout_seconds = 0.15
+        self.fake.delay_actions["send_group_msg"] = 0.4
+        notifier = app.Notifier(self.cfg, self.client, sleep=lambda seconds: None)
+        report = notifier.send_all()
+        sends = [body for action, body in self.fake.requests if action == "send_group_msg"]
+        # 第 1 个群两条超时 + 第 2 个群第一条超时 → 判定发送通道卡死，后面全部跳过
+        self.assertEqual(
+            [body["group_id"] for body in sends],
+            [1126608630, 1126608630, 222222222],
+        )
+        self.assertFalse(any(report.groups.values()))
+        self.assertFalse(any(report.contacts.values()))
+        signs = [body for action, body in self.fake.requests if action == "send_group_sign"]
+        self.assertEqual(len(signs), 1)  # 只有 DLCE 的打卡在卡死之前执行了
+
+    def test_sign_api_called_once_when_list_not_updated(self):
+        self.fake.signed_list_empty = True
+        report = app.Notifier(self.cfg, self.client, sleep=lambda seconds: None).send_all()
+        signs = [body.get("group_id") for action, body in self.fake.requests if action == "send_group_sign"]
+        self.assertEqual(signs, ["1126608630", "222222222"])
+        queries = [action for action, _ in self.fake.requests if action == "get_group_signed_list"]
+        self.assertEqual(len(queries), 6)  # 每个群只查询 3 次，不再重复打卡
+        self.assertFalse(any(report.groups.values()))
+
+    def test_sign_timeout_is_not_retried(self):
+        self.cfg.onebot.timeout_seconds = 0.15
+        self.fake.delay_actions["send_group_sign"] = 0.4
+        notifier = app.Notifier(self.cfg, self.client, sleep=lambda seconds: None)
+        report = notifier.send_all()
+        signs = [body.get("group_id") for action, body in self.fake.requests if action == "send_group_sign"]
+        self.assertEqual(signs, ["1126608630", "222222222"])
+        self.assertEqual(len(self.fake.sent()), 4)  # 消息发送不受打卡超时影响
+        self.assertFalse(any(report.groups.values()))
+        self.assertTrue(all(report.contacts.values()))
+
     def test_one_group_failure_does_not_block_others(self):
         self.fake.fail_group_ids = {222222222}
         report = app.Notifier(self.cfg, self.client).send_all()
@@ -291,6 +444,172 @@ class NotifierTests(unittest.TestCase):
         report = app.Notifier(self.cfg, self.client).send_all()
         self.assertFalse(report.groups[1126608630])
         self.assertEqual(len(self.fake.sent()), 4)
+
+
+class RunStateTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeOneBot()
+        self.addCleanup(self.fake.close)
+        self.cfg = make_config(self.fake.base_url)
+        self.client = app.OneBotClient(self.cfg.onebot)
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state_path = Path(self.tmp.name) / "checkin_state.json"
+
+    def _notifier(self, **kwargs):
+        kwargs.setdefault("sleep", lambda seconds: None)
+        kwargs.setdefault("state_path", self.state_path)
+        return app.Notifier(self.cfg, self.client, **kwargs)
+
+    def _statuses(self) -> dict[str, str]:
+        state = app.RunState.load(self.state_path)
+        self.assertIsNotNone(state)
+        return {step.id: step.status for step in state.steps}
+
+    def test_successful_run_removes_state_file(self):
+        report = self._notifier().send_all()
+        self.assertTrue(report.ok)
+        self.assertFalse(self.state_path.exists())
+
+    def test_failed_steps_are_saved_and_continue_only_does_unfinished(self):
+        self.fake.fail_group_ids = {222222222}
+        report = self._notifier().send_all()
+        self.assertFalse(report.ok)
+        self.assertTrue(self.state_path.exists())
+
+        state = app.RunState.load(self.state_path)
+        self.assertEqual(state.counts(), (5, 8))
+        statuses = self._statuses()
+        self.assertEqual(statuses["group_sign:1126608630"], app.STEP_DONE)
+        self.assertEqual(statuses["group_message:1126608630:1"], app.STEP_DONE)
+        self.assertEqual(statuses["group_message:222222222:1"], app.STEP_FAILED)
+        self.assertEqual(statuses["group_sign:222222222"], app.STEP_FAILED)
+        self.assertEqual(statuses["contact_message:3623635720:1"], app.STEP_DONE)
+
+        # 模拟修好群/重新登录后带 --continue：只补 222 的两条消息和它的打卡。
+        self.fake.fail_group_ids.clear()
+        self.fake.requests.clear()
+        report = self._notifier().send_all(resume=True)
+        self.assertTrue(report.ok)
+        self.assertEqual(self.fake.sent(), [(222222222, "早"), (222222222, "泡")])
+        self.assertEqual(self.fake.sent_private(), [])
+        signs = [
+            int(body["group_id"]) for action, body in self.fake.requests
+            if action == "send_group_sign"
+        ]
+        self.assertEqual(signs, [222222222])
+        self.assertFalse(self.state_path.exists())
+
+    def test_session_invalid_state_can_be_resumed_from_failure(self):
+        self.fake.scripted_payloads["send_group_msg"] = [
+            {"status": "ok", "retcode": 0, "data": {"message_id": 1}},
+            {"status": "ok", "retcode": 0, "data": {"message_id": 2}},
+            event_checker_failure(1006514),
+        ]
+        report = self._notifier().send_all()
+        self.assertFalse(report.ok)
+        self.assertTrue(self.state_path.exists())
+
+        state = app.RunState.load(self.state_path)
+        done, total = state.counts()
+        self.assertEqual((done, total), (3, 8))
+        statuses = self._statuses()
+        self.assertEqual(statuses["group_message:222222222:1"], app.STEP_FAILED)
+        # 会话失效后跳过的步骤保持 pending，不能误记为成功或失败。
+        self.assertEqual(statuses["group_message:222222222:2"], app.STEP_PENDING)
+        self.assertEqual(statuses["group_sign:222222222"], app.STEP_PENDING)
+        self.assertEqual(statuses["contact_message:3623635720:1"], app.STEP_PENDING)
+        self.assertIn("登录态已失效", state.steps[3].detail)
+
+        self.fake.requests.clear()
+        report = self._notifier().send_all(resume=True)
+        self.assertTrue(report.ok)
+        self.assertEqual(self.fake.sent(), [(222222222, "早"), (222222222, "泡")])
+        self.assertEqual(
+            self.fake.sent_private(),
+            [(3623635720, "早"), (3623635720, "泡")],
+        )
+        signs = [
+            int(body["group_id"]) for action, body in self.fake.requests
+            if action == "send_group_sign"
+        ]
+        self.assertEqual(signs, [222222222])
+        self.assertFalse(self.state_path.exists())
+
+    def test_interrupted_running_step_is_retried_on_continue(self):
+        state = app.RunState(steps=app.build_run_plan(self.cfg))
+        for step in state.steps[:3]:
+            step.status = app.STEP_DONE
+        state.steps[3].status = app.STEP_RUNNING
+        state.save(self.state_path)
+
+        report = self._notifier().send_all(resume=True)
+        self.assertTrue(report.ok)
+        # 中断的 222 第一条要重试（无法知道是否已送达），已完成的 DLCE 不重发。
+        self.assertEqual(self.fake.sent(), [(222222222, "早"), (222222222, "泡")])
+        self.assertEqual(len(self.fake.sent_private()), 2)
+        self.assertFalse(self.state_path.exists())
+
+    def test_resume_without_state_is_noop(self):
+        report = self._notifier().send_all(resume=True)
+        self.assertTrue(report.ok)
+        self.assertEqual(self.fake.requests, [])
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(app.cmd_continue(self.cfg, self.client, state_path=self.state_path), 0)
+        self.assertEqual(self.fake.requests, [])
+        self.assertIn("没有未完成", output.getvalue())
+
+    def test_resume_refuses_when_config_or_messages_changed(self):
+        app.RunState(steps=app.build_run_plan(self.cfg)).save(self.state_path)
+        self.cfg.groups[1].messages = ["改了消息"]
+        report = self._notifier().send_all(resume=True)
+        self.assertFalse(report.ok)
+        self.assertEqual(self.fake.requests, [])
+        self.assertTrue(self.state_path.exists())
+
+        output = StringIO()
+        with redirect_stdout(output):
+            rc = app.cmd_continue(self.cfg, self.client, state_path=self.state_path)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.fake.requests, [])
+        self.assertIn("不一致", output.getvalue())
+
+    def test_fresh_run_archives_old_state_instead_of_auto_resuming(self):
+        app.RunState(steps=app.build_run_plan(self.cfg)).save(self.state_path)
+        report = self._notifier().send_all()
+        self.assertTrue(report.ok)
+        self.assertFalse(self.state_path.exists())
+        archives = list(Path(self.tmp.name).glob("checkin_state.abandoned-*.json"))
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(len(self.fake.sent()), 4)
+
+    def test_continue_dry_run_does_not_send(self):
+        state = app.RunState(steps=app.build_run_plan(self.cfg))
+        state.steps[0].status = app.STEP_DONE
+        state.save(self.state_path)
+        output = StringIO()
+        with redirect_stdout(output):
+            rc = app.cmd_continue(self.cfg, self.client, dry_run=True, state_path=self.state_path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.fake.requests, [])
+        self.assertTrue(self.state_path.exists())
+        self.assertIn("dry-run", output.getvalue())
+
+    def test_cli_accepts_continue_alone_or_with_now(self):
+        parser = app.build_parser()
+        self.assertTrue(parser.parse_args(["--continue"]).continue_run)
+        args = parser.parse_args(["--now", "--continue"])
+        self.assertTrue(args.now and args.continue_run)
+        with redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                app.main(["--continue", "--check"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_run_state_path_uses_config_stem_for_non_default_config(self):
+        self.assertEqual(app.run_state_path(self.cfg), app.ROOT / "logs" / "checkin_state.json")
+        self.cfg.config_path = app.ROOT / "config2.json"
+        self.assertEqual(app.run_state_path(self.cfg), app.ROOT / "logs" / "checkin_state.config2.json")
 
 
 class SchedulerTests(unittest.TestCase):

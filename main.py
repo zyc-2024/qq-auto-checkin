@@ -8,6 +8,7 @@
     python main.py                 # 常驻，等待每天 00:00:00
     python main.py --check         # 检查 OneBot 连接、账号、所有群
     python main.py --now           # 立即向所有群发送一次（测试用）
+    python main.py --continue      # 继续上次未完成的执行（跳过已成功的步骤）
     python main.py --now --dry-run # 只打印，不真正发送
 
 仅依赖 Python 标准库。
@@ -26,7 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -56,7 +57,9 @@ log = logging.getLogger("qqautocheck")
 class OneBotConfig:
     api_base: str = "http://127.0.0.1:3000"
     access_token: str = ""
-    timeout_seconds: float = 10.0
+    # 必须比 NapCat 的 onebot11 配置 timeout.baseTimeout（默认 10 秒）长，
+    # 否则客户端会先超时，永远收不到 NapCat 返回的结构化错误。
+    timeout_seconds: float = 20.0
     # 连接失败后每隔多少秒重试（直到成功）
     connect_retry_seconds: float = 5.0
 
@@ -147,6 +150,8 @@ class Config:
     flow: FlowConfig = field(default_factory=FlowConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    # 只用于区分不同 --config 的执行断点，不从配置 JSON 读取
+    config_path: Path | None = field(default=None, repr=False, compare=False)
 
 
 def _build(cls: type, data: dict[str, Any], section: str):
@@ -310,6 +315,7 @@ def load_config(path: Path) -> Config:
         raise SystemExit(str(exc)) from exc
 
     cfg.onebot.api_base = cfg.onebot.api_base.rstrip("/")
+    cfg.config_path = path
     return cfg
 
 
@@ -381,7 +387,68 @@ class OneBotError(Exception):
 
 
 class OneBotConnectionError(OneBotError):
-    """连接层失败（服务未启动/端口拒绝/超时），需要一直重试。"""
+    """连不上 OneBot 服务（未启动/端口拒绝/连接超时），需要一直重试到连上。"""
+
+
+class OneBotTimeoutError(OneBotError):
+    """请求已经发给 NapCat，但没等到回复。
+
+    对 send_* 来说这是“结果未知”：消息可能已经送达，也可能没有。不能当成
+    连接断开一直重试，否则既会卡住后面的所有目标，还可能重复发消息。
+    """
+
+
+# 访问本机 OneBot 服务绝不能走系统代理：开着代理软件时（例如 Veee 会把
+# 127.0.0.1 也交给代理，httplib 会拿到 503 / 超时），明明 NapCat 已登录
+# 并监听 3000，main.py 却会一直报连接失败。ProxyHandler({}) 强制直连。
+_ONEBOT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+# NapCat 在 sendMsg 被 QQ 内核受理后没等到 onMsgInfoListUpdate 时：
+# - result 0 时只是回执丢了，消息通常已经发出；
+# - result 120 时 QQ 已经受理，网上有记录表明消息实际已送达，重试会刷屏；
+# - 超过 NapCat timeout.baseTimeout（默认 10 秒）会返回 "Timeout: NTEvent ..."；
+# - result 110 表示已经被移出该群，重试没有意义。
+DELIVERED_RECEIPT_RESULT = 120
+REMOVED_FROM_GROUP_RESULT = 110
+# QQ 会话失效/被踢下线时，EventChecker 会带这个 result。此时 NapCat 的
+# get_status 仍可能返回 online=true，但所有发送都会失败，必须停止并重新登录。
+QQ_SESSION_INVALID_RESULT = 1006514
+# 连续多少次“发送超时/回执异常”后判定发送通道卡死，跳过剩余目标（需要重启 QQ）
+SEND_TIMEOUT_STREAK_LIMIT = 3
+_EVENT_CHECK_RESULT_RE = re.compile(r'"result"\s*:\s*(-?\d+)')
+
+
+def event_check_result(exc: BaseException) -> int | None:
+    """从 NapCat EventChecker Failed 错误里取出 QQ 内核的 result 码。"""
+    text = str(exc)
+    if "EventChecker Failed" not in text:
+        return None
+    match = _EVENT_CHECK_RESULT_RE.search(text)
+    return int(match.group(1)) if match else None
+
+
+def is_ambiguous_send_error(exc: BaseException) -> bool:
+    """回执超时或异常时，消息可能已经送达，不能自动重试（会重复发）。"""
+    if isinstance(exc, OneBotTimeoutError):
+        return True
+    if "Timeout: NTEvent" in str(exc):
+        return True
+    return event_check_result(exc) in (0, DELIVERED_RECEIPT_RESULT)
+
+
+def is_session_invalid_error(exc: BaseException) -> bool:
+    """QQ 登录态失效（例如 result=1006514「网络连接异常!」）。
+
+    这类错误下 get_status 仍会显示 online=true（假在线），只有发送或查询
+    PSKey 时才暴露。继续重试没有意义，只会对剩余群刷出大量失败。
+    """
+    text = str(exc)
+    if event_check_result(exc) == QQ_SESSION_INVALID_RESULT:
+        return True
+    # 有的 NapCat 版本把 1006514 放在外层 retcode；会话失效后
+    # get_group_signed_list 也会因 PSKey 缺失报这个 TypeError。
+    return "1006514" in text or "Cannot read properties of undefined (reading 'length')" in text
 
 
 class OneBotClient:
@@ -398,17 +465,21 @@ class OneBotClient:
             req.add_header("Authorization", f"Bearer {self.cfg.access_token}")
 
         try:
-            with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
+            with _ONEBOT_OPENER.open(req, timeout=self.cfg.timeout_seconds) as resp:
                 text = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
             raise OneBotError(f"HTTP {exc.code}（{action}）: {detail}") from exc
         except urllib.error.URLError as exc:
+            # 连接阶段失败（拒绝连接、连接超时等）：服务可能没起来，继续等它恢复。
             raise OneBotConnectionError(
                 f"无法连接 OneBot 服务 {self.base}：{exc.reason}"
             ) from exc
-        except (TimeoutError, OSError) as exc:
-            raise OneBotConnectionError(f"请求 {action} 超时或失败: {exc}") from exc
+        except TimeoutError as exc:
+            # 连接已经建立、请求也发出去了，只是没等到响应：结果未知。
+            raise OneBotTimeoutError(f"请求 {action} 等待回复超时: {exc}") from exc
+        except OSError as exc:
+            raise OneBotConnectionError(f"请求 {action} 失败: {exc}") from exc
 
         try:
             payload = json.loads(text)
@@ -507,19 +578,235 @@ class SendReport:
         )
 
 
+RUN_STATE_VERSION = 1
+RUN_STATE_FILENAME = "checkin_state.json"
+
+STEP_PENDING = "pending"
+STEP_RUNNING = "running"
+STEP_DONE = "done"
+STEP_FAILED = "failed"
+STEP_UNCERTAIN = "uncertain"
+STEP_STATUSES = {STEP_PENDING, STEP_RUNNING, STEP_DONE, STEP_FAILED, STEP_UNCERTAIN}
+
+
+@dataclass
+class RunStep:
+    """一条可独立记录进度的最小发送/打卡步骤。"""
+
+    id: str
+    kind: str
+    target: int
+    label: str = ""
+    text: str = ""
+    index: int = 0
+    total: int = 0
+    status: str = STEP_PENDING
+    attempts: int = 0
+    detail: str = ""
+    updated_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "RunStep":
+        if not isinstance(data, dict) or not data.get("id") or not data.get("kind"):
+            raise ValueError("执行状态步骤格式错误")
+        status = str(data.get("status", STEP_PENDING))
+        if status not in STEP_STATUSES:
+            status = STEP_PENDING
+        return cls(
+            id=str(data["id"]),
+            kind=str(data["kind"]),
+            target=int(data.get("target", 0) or 0),
+            label=str(data.get("label", "")),
+            text=str(data.get("text", "")),
+            index=int(data.get("index", 0) or 0),
+            total=int(data.get("total", 0) or 0),
+            status=status,
+            attempts=int(data.get("attempts", 0) or 0),
+            detail=str(data.get("detail", "")),
+            updated_at=str(data.get("updated_at", "")),
+        )
+
+
+@dataclass
+class RunState:
+    """一次完整执行的断点；全部成功后会自动删除。"""
+
+    steps: list[RunStep] = field(default_factory=list)
+    version: int = RUN_STATE_VERSION
+    run_id: str = ""
+    started_at: str = ""
+    updated_at: str = ""
+
+    def __post_init__(self) -> None:
+        now = now_cn()
+        if not self.run_id:
+            self.run_id = now.strftime("%Y%m%d-%H%M%S")
+        if not self.started_at:
+            self.started_at = now.isoformat(timespec="seconds")
+        if not self.updated_at:
+            self.updated_at = self.started_at
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "updated_at": self.updated_at,
+            "steps": [asdict(step) for step in self.steps],
+        }
+
+    def counts(self) -> tuple[int, int]:
+        return sum(1 for step in self.steps if step.status == STEP_DONE), len(self.steps)
+
+    def all_done(self) -> bool:
+        return all(step.status == STEP_DONE for step in self.steps)
+
+    def save(self, path: Path) -> None:
+        self.updated_at = now_cn().isoformat(timespec="seconds")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: Path) -> "RunState | None":
+        if not path.exists():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"执行状态文件损坏或无法读取：{exc}") from exc
+        if not isinstance(raw, dict) or raw.get("version") != RUN_STATE_VERSION:
+            raise ValueError("执行状态文件版本不受支持")
+        steps_raw = raw.get("steps", [])
+        if not isinstance(steps_raw, list):
+            raise ValueError("执行状态文件步骤列表格式错误")
+        return cls(
+            steps=[RunStep.from_dict(item) for item in steps_raw],
+            run_id=str(raw.get("run_id", "")),
+            started_at=str(raw.get("started_at", "")),
+            updated_at=str(raw.get("updated_at", "")),
+        )
+
+
+@dataclass
+class SendOutcome:
+    """单个步骤一次执行的结果；failed 与 uncertain 都可在 --continue 时重试。"""
+
+    ok: bool
+    detail: str = ""
+    uncertain: bool = False
+    attempted: bool = True
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def run_state_path(cfg: Config) -> Path:
+    """断点文件放在日志目录；非默认配置使用不同的文件名避免互相覆盖。"""
+    filename = RUN_STATE_FILENAME
+    if cfg.config_path is not None and cfg.config_path.name.lower() != DEFAULT_CONFIG_PATH.name.lower():
+        filename = f"{Path(RUN_STATE_FILENAME).stem}.{cfg.config_path.stem}{Path(RUN_STATE_FILENAME).suffix}"
+    return ROOT / cfg.logging.directory / filename
+
+
+def build_run_plan(cfg: Config) -> list[RunStep]:
+    """按 send_all 的真实执行顺序，把一次完整运行拆成可恢复的步骤。"""
+    steps: list[RunStep] = []
+    dlce = find_dlce_group(cfg)
+    dlce_id = dlce.group_id if dlce else None
+    other_groups = [group for group in cfg.groups if group.group_id != dlce_id]
+
+    def add_group_steps(group: GroupConfig) -> None:
+        label = Notifier._label(group)
+        if native_sign_for(cfg, group):
+            steps.append(RunStep(
+                id=f"group_sign:{group.group_id}", kind="group_sign",
+                target=group.group_id, label=label,
+            ))
+        messages = messages_for(cfg, group)
+        for index, text in enumerate(messages, 1):
+            steps.append(RunStep(
+                id=f"group_message:{group.group_id}:{index}", kind="group_message",
+                target=group.group_id, label=label, text=text,
+                index=index, total=len(messages),
+            ))
+
+    if dlce:
+        add_group_steps(dlce)
+    for group in other_groups:
+        label = Notifier._label(group)
+        messages = messages_for(cfg, group)
+        for index, text in enumerate(messages, 1):
+            steps.append(RunStep(
+                id=f"group_message:{group.group_id}:{index}", kind="group_message",
+                target=group.group_id, label=label, text=text,
+                index=index, total=len(messages),
+            ))
+    for group in other_groups:
+        if native_sign_for(cfg, group):
+            steps.append(RunStep(
+                id=f"group_sign:{group.group_id}", kind="group_sign",
+                target=group.group_id, label=Notifier._label(group),
+            ))
+    for contact in cfg.contacts:
+        label = Notifier._contact_label(contact)
+        messages = messages_for_contact(cfg, contact)
+        for index, text in enumerate(messages, 1):
+            steps.append(RunStep(
+                id=f"contact_message:{contact.user_id}:{index}", kind="contact_message",
+                target=contact.user_id, label=label, text=text,
+                index=index, total=len(messages),
+            ))
+    for bot in cfg.bots:
+        label = Notifier._bot_label(bot)
+        messages = messages_for_bot(cfg, bot)
+        for index, text in enumerate(messages, 1):
+            steps.append(RunStep(
+                id=f"bot_message:{bot.user_id}:{index}", kind="bot_message",
+                target=bot.user_id, label=label, text=text,
+                index=index, total=len(messages),
+            ))
+    if cfg.imc_sign.enabled:
+        steps.append(RunStep(
+            id=f"imc_sign:{cfg.imc_sign.group_id}", kind="imc_sign",
+            target=cfg.imc_sign.group_id,
+            label=f"{cfg.imc_sign.name or 'IMC'}({cfg.imc_sign.group_id})",
+            text=cfg.imc_sign.command, index=1, total=1,
+        ))
+    return steps
+
+
+def plan_signature(steps: list[RunStep]) -> list[tuple[Any, ...]]:
+    """恢复时只比较会影响实际发送动作的内容，忽略 label/status 等展示字段。"""
+    return [
+        (step.id, step.kind, step.target, step.text, step.index, step.total)
+        for step in steps
+    ]
+
+
 class Notifier:
-    """群、联系人、机器人并发执行；同一个目标内按配置顺序逐条发送。"""
+    """按固定顺序执行群、联系人、机器人、IMC；可选把每一步进度保存到断点文件。"""
 
     def __init__(
         self,
         cfg: Config,
         client: OneBotClient,
         sleep: Callable[[float], None] = time.sleep,
+        state_path: Path | None = None,
     ):
         self.cfg = cfg
         self.client = client
         self.sleep = sleep
+        self.state_path = state_path
         self._self_id: int | None = None
+        self._send_timeout_streak = 0
+        self._send_channel_stuck = False
+        self._state: RunState | None = None
+        self._steps_by_id: dict[str, RunStep] = {}
 
     def notify_sound(self, ok: bool = True) -> None:
         if self.cfg.logging.sound_notify:
@@ -549,7 +836,111 @@ class Notifier:
                     self.notify_sound(False)
                 self.sleep(interval)
 
-    def send_all(self) -> SendReport:
+    def _save_state(self) -> None:
+        if self.state_path is None or self._state is None:
+            return
+        try:
+            self._state.save(self.state_path)
+        except OSError as exc:
+            log.error("保存执行状态失败：%s", exc)
+
+    def _begin_run(self, resume: bool) -> str:
+        """准备本次运行的步骤状态；返回 ok / none（没有断点）/ mismatch（配置已变）。"""
+        self._state = None
+        self._steps_by_id = {}
+        if resume and self.state_path is not None:
+            state = RunState.load(self.state_path)
+            if state is None:
+                log.info("没有未完成的执行记录，无需继续（%s）", self.state_path)
+                return "none"
+            if plan_signature(state.steps) != plan_signature(build_run_plan(self.cfg)):
+                log.error(
+                    "未完成的执行记录与当前配置/消息不一致，无法安全续跑：%s；"
+                    "请恢复原配置后再试，或删除该文件后用 --now 重新开始",
+                    self.state_path,
+                )
+                return "mismatch"
+            for step in state.steps:
+                if step.status == STEP_RUNNING:
+                    # 上次可能是 Ctrl+C、崩溃或断电；不知道是否送达，重试前明确记为失败。
+                    step.status = STEP_FAILED
+                    step.detail = "上次执行这一步时进程中断，结果未知"
+                    step.updated_at = now_cn().isoformat(timespec="seconds")
+            self._state = state
+            self._steps_by_id = {step.id: step for step in state.steps}
+            done, total = state.counts()
+            log.info(
+                "继续上次未完成的执行：run_id=%s，已完成 %d/%d，跳过已完成项（%s）",
+                state.run_id, done, total, self.state_path,
+            )
+            self._save_state()
+            return "ok"
+
+        state = RunState(steps=build_run_plan(self.cfg))
+        self._state = state
+        self._steps_by_id = {step.id: step for step in state.steps}
+        if self.state_path is not None:
+            if self.state_path.exists():
+                stamp = now_cn().strftime("%Y%m%d-%H%M%S-%f")
+                backup = self.state_path.with_name(
+                    f"{self.state_path.stem}.abandoned-{stamp}{self.state_path.suffix}"
+                )
+                try:
+                    self.state_path.replace(backup)
+                    log.warning(
+                        "发现旧的执行状态，已另存为 %s；本次从头执行。"
+                        "若要接着上次未完成的进度，请使用 python main.py --continue",
+                        backup,
+                    )
+                except OSError as exc:
+                    log.error("旧执行状态无法归档（将被本轮覆盖）：%s", exc)
+            self._save_state()
+            log.info(
+                "已创建本轮执行状态：%s（共 %d 步）；若中途失败或中断，"
+                "可用 python main.py --continue 只补做未完成项",
+                self.state_path, len(state.steps),
+            )
+        return "ok"
+
+    def _step_start(self, step: RunStep) -> None:
+        step.status = STEP_RUNNING
+        step.attempts += 1
+        step.detail = ""
+        step.updated_at = now_cn().isoformat(timespec="seconds")
+        self._save_state()
+
+    def _step_finish(self, step: RunStep, outcome: SendOutcome) -> None:
+        if not outcome.attempted:
+            return
+        if outcome.ok:
+            step.status = STEP_DONE
+        else:
+            step.status = STEP_UNCERTAIN if outcome.uncertain else STEP_FAILED
+        step.detail = outcome.detail[:1000]
+        step.updated_at = now_cn().isoformat(timespec="seconds")
+        self._save_state()
+
+    def _finish_run_state(self, report: SendReport) -> None:
+        if self._state is None or self.state_path is None:
+            return
+        if report.ok and self._state.all_done():
+            try:
+                self.state_path.unlink(missing_ok=True)
+                log.info("全部步骤成功，已清除执行状态记录：%s", self.state_path)
+            except OSError as exc:
+                log.error("清除执行状态记录失败：%s", exc)
+            self._state = None
+            self._steps_by_id = {}
+            return
+        self._save_state()
+        done, total = self._state.counts()
+        log.warning(
+            "本轮存在未完成/失败的步骤：已完成 %d/%d。执行状态已保留在 %s；"
+            "处理完问题后运行 `python main.py --continue` 只补做剩余项。",
+            done, total, self.state_path,
+        )
+
+    def send_all(self, resume: bool = False) -> SendReport:
         groups = self.cfg.groups
         contacts = self.cfg.contacts
         bots = self.cfg.bots
@@ -557,6 +948,14 @@ class Notifier:
         if not groups and not contacts and not bots and not sign_enabled:
             log.error("没有配置任何群、联系人或机器人，请检查 config.json")
             return SendReport()
+
+        self._send_timeout_streak = 0
+        self._send_channel_stuck = False
+        begin = self._begin_run(resume)
+        if begin == "none":
+            return SendReport()
+        if begin == "mismatch":
+            return SendReport(sign=False)
 
         self.wait_for_connection()
         report = SendReport()
@@ -608,11 +1007,26 @@ class Notifier:
         for bot in bots:
             report.bots[bot.user_id] = self._send_to_bot(bot)
         if sign_enabled:
-            try:
-                report.sign = ImcSigner(self.cfg, self.client, self.sleep).run()
-            except Exception as exc:
-                log.exception("IMC 签到流程异常：%s", exc)
+            imc_step = self._steps_by_id.get(f"imc_sign:{self.cfg.imc_sign.group_id}")
+            if imc_step is not None and imc_step.status == STEP_DONE:
+                log.info("[IMC 签到] 上次已成功，跳过")
+                report.sign = True
+            elif self._send_channel_stuck:
+                log.error("发送通道已判定卡死，跳过 IMC 签到（重启 QQ/NapCat 后再执行）")
                 report.sign = False
+            else:
+                if imc_step is not None:
+                    self._step_start(imc_step)
+                imc_detail = ""
+                try:
+                    imc_ok = ImcSigner(self.cfg, self.client, self.sleep).run()
+                except Exception as exc:
+                    log.exception("IMC 签到流程异常：%s", exc)
+                    imc_ok = False
+                    imc_detail = f"IMC 签到流程异常：{exc}"
+                if imc_step is not None:
+                    self._step_finish(imc_step, SendOutcome(imc_ok, imc_detail))
+                report.sign = imc_ok
 
         group_ok = sum(1 for ok in report.groups.values() if ok)
         contact_ok = sum(1 for ok in report.contacts.values() if ok)
@@ -632,24 +1046,56 @@ class Notifier:
                 bot_ok, len(report.bots), sign_text,
             )
             self.notify_sound(False)
+        self._finish_run_state(report)
         return report
+
+    def _run_message_step(
+        self,
+        *,
+        step_id: str,
+        label: str,
+        sender: Callable[[], Any],
+        text: str,
+        index: int,
+        total: int,
+        action: str,
+        sleep_before: float = 0.0,
+    ) -> bool:
+        step = self._steps_by_id.get(step_id)
+        if step is not None and step.status == STEP_DONE:
+            log.info("[%s] 第 %d/%d 条%s上次已成功，跳过：%s", label, index, total, action, text)
+            return True
+        if sleep_before > 0:
+            self.sleep(sleep_before)
+        if step is not None and not self._send_channel_stuck:
+            self._step_start(step)
+        outcome = self._send_with_retry(label, sender, text, index, total)
+        if step is not None and outcome.attempted:
+            self._step_finish(step, outcome)
+        if outcome.ok:
+            log.info("[%s] 第 %d/%d 条%s成功：%s", label, index, total, action, text)
+            return True
+        log.error("[%s] 第 %d/%d 条%s失败：%s", label, index, total, action, text)
+        return False
 
     def _send_messages_to_group(self, group: GroupConfig) -> bool:
         messages = messages_for(self.cfg, group)
         label = self._label(group)
         ok_all = True
         for index, text in enumerate(messages):
-            if index > 0 and self.cfg.schedule.message_interval_seconds > 0:
-                self.sleep(self.cfg.schedule.message_interval_seconds)
-            if self._send_with_retry(
-                label,
-                lambda: self.client.send_group_text(group.group_id, text),
-                text, index + 1, len(messages),
+            if not self._run_message_step(
+                step_id=f"group_message:{group.group_id}:{index + 1}",
+                label=label,
+                sender=lambda text=text: self.client.send_group_text(group.group_id, text),
+                text=text,
+                index=index + 1,
+                total=len(messages),
+                action="发送",
+                sleep_before=(
+                    self.cfg.schedule.message_interval_seconds if index > 0 else 0.0
+                ),
             ):
-                log.info("[%s] 第 %d/%d 条发送成功：%s", label, index + 1, len(messages), text)
-            else:
                 ok_all = False
-                log.error("[%s] 第 %d/%d 条发送失败：%s", label, index + 1, len(messages), text)
         return ok_all
 
     def _send_to_contact(self, contact: ContactConfig) -> bool:
@@ -657,17 +1103,19 @@ class Notifier:
         label = self._contact_label(contact)
         ok_all = True
         for index, text in enumerate(messages):
-            if index > 0 and self.cfg.schedule.message_interval_seconds > 0:
-                self.sleep(self.cfg.schedule.message_interval_seconds)
-            if self._send_with_retry(
-                label,
-                lambda: self.client.send_private_text(contact.user_id, text),
-                text, index + 1, len(messages),
+            if not self._run_message_step(
+                step_id=f"contact_message:{contact.user_id}:{index + 1}",
+                label=label,
+                sender=lambda text=text: self.client.send_private_text(contact.user_id, text),
+                text=text,
+                index=index + 1,
+                total=len(messages),
+                action="私聊发送",
+                sleep_before=(
+                    self.cfg.schedule.message_interval_seconds if index > 0 else 0.0
+                ),
             ):
-                log.info("[%s] 第 %d/%d 条私聊发送成功：%s", label, index + 1, len(messages), text)
-            else:
                 ok_all = False
-                log.error("[%s] 第 %d/%d 条私聊发送失败：%s", label, index + 1, len(messages), text)
         return ok_all
 
     def _send_to_bot(self, bot: BotConfig) -> bool:
@@ -675,45 +1123,87 @@ class Notifier:
         label = self._bot_label(bot)
         ok_all = True
         for index, text in enumerate(messages):
-            if index > 0 and self.cfg.schedule.message_interval_seconds > 0:
-                self.sleep(self.cfg.schedule.message_interval_seconds)
-            if self._send_with_retry(
-                label,
-                lambda: self.client.send_private_text(bot.user_id, text),
-                text, index + 1, len(messages),
+            if not self._run_message_step(
+                step_id=f"bot_message:{bot.user_id}:{index + 1}",
+                label=label,
+                sender=lambda text=text: self.client.send_private_text(bot.user_id, text),
+                text=text,
+                index=index + 1,
+                total=len(messages),
+                action="机器人指令发送",
+                sleep_before=(
+                    self.cfg.schedule.message_interval_seconds if index > 0 else 0.0
+                ),
             ):
-                log.info("[%s] 第 %d/%d 条机器人指令发送成功：%s", label, index + 1, len(messages), text)
-            else:
                 ok_all = False
-                log.error("[%s] 第 %d/%d 条机器人指令发送失败：%s", label, index + 1, len(messages), text)
         return ok_all
 
     def native_sign(self, group: GroupConfig) -> bool:
-        """调用 QQ 原生群打卡，并确认今日签到列表里已有自己。"""
+        """调用 QQ 原生群打卡，并确认今日签到列表里已有自己。
+
+        打卡接口返回成功后只查询签到列表确认，不再重复调用打卡接口。
+        """
         label = self._label(group)
+        step = self._steps_by_id.get(f"group_sign:{group.group_id}")
+        if step is not None and step.status == STEP_DONE:
+            log.info("[%s] QQ 原生群打卡上次已成功，跳过", label)
+            return True
+        if self._send_channel_stuck:
+            log.warning("[%s] QQ 群打卡跳过：发送通道已判定卡死", label)
+            return False
+        if step is not None:
+            self._step_start(step)
+
+        def finish(ok: bool, detail: str = "", uncertain: bool = False) -> bool:
+            if step is not None:
+                self._step_finish(step, SendOutcome(ok, detail, uncertain=uncertain))
+            return ok
+
         attempts = max(1, int(self.cfg.schedule.retry_times))
         attempt = 0
 
+        # 第一步：调用打卡接口。只有接口本身报错才重试（最多 retry_times 次）。
         while True:
+            if self._send_channel_stuck:
+                log.warning("[%s] QQ 群打卡跳过：发送通道已判定卡死", label)
+                return finish(False, "QQ 群打卡跳过：发送通道已判定卡死")
             try:
                 self.client.send_group_sign(group.group_id)
+                break
+            except OneBotTimeoutError as exc:
+                log.warning("[%s] QQ 群打卡请求超时（结果未知），不重复调用：%s", label, exc)
+                self._note_send_timeout(label)
+                return finish(False, f"QQ 群打卡请求超时（结果未知）：{exc}", uncertain=True)
             except OneBotConnectionError as exc:
                 log.warning("[%s] QQ 群打卡连接失败，持续重试：%s", label, exc)
                 self.sleep(max(1.0, float(self.cfg.onebot.connect_retry_seconds)))
-                continue
             except OneBotError as exc:
+                if is_session_invalid_error(exc):
+                    log.error(
+                        "[%s] QQ 原生群打卡失败：QQ 登录态已失效（result=1006514），"
+                        "请重新扫码登录 NapCat 后再执行：%s",
+                        label, exc,
+                    )
+                    self._mark_session_invalid(exc)
+                    return finish(False, f"QQ 登录态已失效：{exc}")
+                if is_ambiguous_send_error(exc):
+                    log.warning("[%s] QQ 群打卡回执异常（可能已打卡），不重复调用：%s", label, exc)
+                    self._note_send_timeout(label)
+                    return finish(False, f"QQ 群打卡回执异常（结果未知）：{exc}", uncertain=True)
                 attempt += 1
                 log.warning("[%s] QQ 群打卡失败（第 %d/%d 次）：%s", label, attempt, attempts, exc)
                 if attempt >= attempts:
                     log.error("[%s] QQ 原生群打卡失败", label)
-                    return False
+                    return finish(False, f"QQ 原生群打卡失败：{exc}")
                 self.sleep(self.cfg.schedule.retry_interval_seconds)
-                continue
 
+        # 第二步：查询今日签到列表确认。接口已经成功，这里只查询、不重发。
+        attempt = 0
+        while True:
             try:
                 if self._signed_today(group.group_id):
                     log.info("[%s] QQ 原生群打卡成功", label)
-                    return True
+                    return finish(True)
                 log.warning(
                     "[%s] 打卡接口已调用，但今日签到列表还没更新（第 %d/%d 次）",
                     label, attempt + 1, attempts,
@@ -723,14 +1213,22 @@ class Notifier:
                 self.sleep(max(1.0, float(self.cfg.onebot.connect_retry_seconds)))
                 continue
             except OneBotError as exc:
+                if is_session_invalid_error(exc):
+                    log.error(
+                        "[%s] QQ 原生群打卡无法确认：QQ 登录态已失效（result=1006514），"
+                        "请重新扫码登录：%s",
+                        label, exc,
+                    )
+                    self._mark_session_invalid(exc)
+                    return finish(False, f"QQ 原生群打卡无法确认：QQ 登录态已失效：{exc}")
                 # 打卡接口本身已经成功，只是查询失败，不重复打卡
                 log.info("[%s] QQ 原生群打卡已执行（状态查询失败：%s）", label, exc)
-                return True
+                return finish(True, f"打卡接口已成功，状态查询失败：{exc}")
 
             attempt += 1
             if attempt >= attempts:
-                log.error("[%s] QQ 原生群打卡失败", label)
-                return False
+                log.error("[%s] QQ 原生群打卡失败（打卡接口已返回成功，但签到列表里一直没出现自己）", label)
+                return finish(False, "QQ 原生群打卡失败：打卡接口已返回成功，但签到列表里一直没出现自己")
             self.sleep(self.cfg.schedule.retry_interval_seconds)
 
     def _signed_today(self, group_id: int) -> bool:
@@ -750,13 +1248,54 @@ class Notifier:
                 return True
         return False
 
-    def _send_with_retry(self, label: str, sender: Callable[[], Any], text: str, index: int, total: int) -> bool:
+    def _note_send_timeout(self, detail: str) -> None:
+        """记录一次发送超时/回执异常；连续多次说明 QQ/NapCat 的发送通道已经卡死。"""
+        self._send_timeout_streak += 1
+        if (
+            self._send_timeout_streak >= SEND_TIMEOUT_STREAK_LIMIT
+            and not self._send_channel_stuck
+        ):
+            self._send_channel_stuck = True
+            log.error(
+                "连续 %d 次发送超时，OneBot/QQ 发送通道疑似卡死（需要重启 QQ/NapCat）；"
+                "跳过剩余消息和打卡。最近一次：%s",
+                self._send_timeout_streak, detail,
+            )
+
+    def _mark_session_invalid(self, detail: str) -> None:
+        """QQ 会话已失效：停止本轮所有后续发送/打卡，等待重新登录。"""
+        if not self._send_channel_stuck:
+            self._send_channel_stuck = True
+            log.error(
+                "QQ 登录态已失效（NapCat 可能仍显示 online=true，属于假在线）；"
+                "本轮停止剩余发送和打卡，请重新扫码登录 NapCat 后再执行。最近一次：%s",
+                detail,
+            )
+
+    def _send_with_retry(
+        self, label: str, sender: Callable[[], Any], text: str, index: int, total: int,
+    ) -> SendOutcome:
         attempts = max(1, int(self.cfg.schedule.retry_times))
         attempt = 0
         while True:
+            if self._send_channel_stuck:
+                log.warning(
+                    "[%s] 发送通道已判定卡死，跳过第 %d/%d 条（重启 QQ/NapCat 后再重试未完成的目标）",
+                    label, index, total,
+                )
+                return SendOutcome(False, "发送通道已判定卡死，未尝试", attempted=False)
             try:
                 sender()
-                return True
+                self._send_timeout_streak = 0
+                return SendOutcome(True)
+            except OneBotTimeoutError as exc:
+                # 请求已经发出去了，结果未知：自动重试可能让群里收到重复消息，记为失败并继续下一个目标。
+                log.warning(
+                    "[%s] 第 %d/%d 条发送超时，结果未知（消息可能已经送达），不自动重试：%s",
+                    label, index, total, exc,
+                )
+                self._note_send_timeout(label)
+                return SendOutcome(False, f"发送超时，结果未知：{exc}", uncertain=True)
             except OneBotConnectionError as exc:
                 log.warning(
                     "[%s] 第 %d/%d 条连接失败，持续重试：%s",
@@ -764,13 +1303,36 @@ class Notifier:
                 )
                 self.sleep(max(1.0, float(self.cfg.onebot.connect_retry_seconds)))
             except OneBotError as exc:
+                if is_session_invalid_error(exc):
+                    log.error(
+                        "[%s] 第 %d/%d 条发送失败：QQ 登录态已失效（result=1006514），本轮停止剩余发送；"
+                        "请重新扫码登录 NapCat 后再执行",
+                        label, index, total,
+                    )
+                    self._mark_session_invalid(exc)
+                    return SendOutcome(False, f"QQ 登录态已失效：{exc}")
+                if is_ambiguous_send_error(exc):
+                    log.warning(
+                        "[%s] 第 %d/%d 条 QQ 回执异常，消息可能已经送达；不自动重试以免重复：%s",
+                        label, index, total, exc,
+                    )
+                    # result=0 的回执超时也是发送通道卡死的信号，连续出现要尽早停手。
+                    self._note_send_timeout(f"{label} 第 {index}/{total} 条")
+                    return SendOutcome(False, f"QQ 回执异常，结果未知：{exc}", uncertain=True)
+                if event_check_result(exc) == REMOVED_FROM_GROUP_RESULT:
+                    log.error(
+                        "[%s] 第 %d/%d 条发送失败：QQ 拒绝发送（result=110，多半是已被移出该群），不再重试",
+                        label, index, total,
+                    )
+                    return SendOutcome(False, f"QQ 拒绝发送（result=110）：{exc}")
+                self._send_timeout_streak = 0
                 attempt += 1
                 log.warning(
                     "[%s] 第 %d/%d 条发送失败（第 %d/%d 次）：%s",
                     label, index, total, attempt, attempts, exc,
                 )
                 if attempt >= attempts:
-                    return False
+                    return SendOutcome(False, f"发送失败：{exc}")
                 self.sleep(self.cfg.schedule.retry_interval_seconds)
 
     @staticmethod
@@ -1466,7 +2028,9 @@ def cmd_check(cfg: Config, client: OneBotClient) -> int:
     return 0
 
 
-def cmd_now(cfg: Config, client: OneBotClient, dry_run: bool) -> int:
+def cmd_now(
+    cfg: Config, client: OneBotClient, dry_run: bool, state_path: Path | None = None,
+) -> int:
     groups = cfg.groups
     contacts = cfg.contacts
     bots = cfg.bots
@@ -1490,7 +2054,62 @@ def cmd_now(cfg: Config, client: OneBotClient, dry_run: bool) -> int:
         print(f"❌ {exc}")
         return 1
 
-    report = Notifier(cfg, client).send_all()
+    report = Notifier(cfg, client, state_path=state_path or run_state_path(cfg)).send_all()
+    return 0 if report.ok else 1
+
+
+def cmd_continue(
+    cfg: Config, client: OneBotClient, dry_run: bool = False, state_path: Path | None = None,
+) -> int:
+    """读取上次留下的执行断点，只补做未成功的步骤。"""
+    path = state_path or run_state_path(cfg)
+    try:
+        state = RunState.load(path)
+    except (OSError, ValueError) as exc:
+        print(f"❌ 无法读取执行状态：{exc}")
+        return 1
+    if state is None:
+        print("没有未完成的执行记录，无需继续。")
+        return 0
+
+    pending = [step for step in state.steps if step.status != STEP_DONE]
+    done, total = state.counts()
+    if not pending:
+        print(f"上次执行（{state.run_id}）已全部完成，无需继续。")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return 0
+
+    print(
+        f"发现未完成的执行记录：{state.run_id}（{path}），"
+        f"已完成 {done}/{total}，待继续 {len(pending)} 项"
+    )
+    if plan_signature(state.steps) != plan_signature(build_run_plan(cfg)):
+        print(
+            "❌ 执行记录与当前配置/消息不一致，无法安全续跑；"
+            "请恢复原配置后再试，或删除状态文件后用 --now 重新开始。"
+        )
+        return 1
+    if dry_run:
+        for step in pending:
+            print(f"  - [{step.kind}] {step.label or step.target} {step.text}（状态：{step.status}）")
+        print("（dry-run：未真正打卡/发送）")
+        return 0
+
+    try:
+        info = client.get_login_info()
+        print(f"当前账号：{info.get('nickname', '?')}（{info.get('user_id', '?')}）")
+    except OneBotError as exc:
+        print(f"❌ 无法连接 OneBot：{exc}")
+        return 1
+
+    try:
+        report = Notifier(cfg, client, state_path=path).send_all(resume=True)
+    except (OSError, ValueError) as exc:
+        print(f"❌ 无法读取执行状态：{exc}")
+        return 1
     return 0 if report.ok else 1
 
 
@@ -1531,12 +2150,18 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--now", action="store_true", help="立即打卡并发送消息（测试用）")
     group.add_argument("--sign", action="store_true", help="只执行 QQ 原生群打卡，不发送消息")
     group.add_argument("--imc-sign", action="store_true", help="只执行 IMC 群签到流程")
-    parser.add_argument("--dry-run", action="store_true", help="配合 --now 使用，只打印不执行")
+    parser.add_argument(
+        "--continue", dest="continue_run", action="store_true",
+        help="继续上次未完成的执行（只补做未成功步骤；可单独使用，或与 --now 联用）",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="配合 --now 或 --continue 使用，只打印不执行")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.continue_run and (args.check or args.sign or args.imc_sign):
+        build_parser().error("--continue 只能单独使用，或与 --now 一起使用")
     cfg = load_config(args.config)
     setup_logging(cfg.logging)
     client = OneBotClient(cfg.onebot)
@@ -1547,13 +2172,15 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_sign(cfg, client)
     if args.imc_sign:
         return cmd_imc_sign(cfg, client)
+    if args.continue_run:
+        return cmd_continue(cfg, client, args.dry_run)
     if args.now:
         return cmd_now(cfg, client, args.dry_run)
 
     lock = SingleInstanceLock(LOCK_PATH)
     lock.acquire()
     try:
-        notifier = Notifier(cfg, client)
+        notifier = Notifier(cfg, client, state_path=run_state_path(cfg))
         MidnightScheduler(cfg, notifier).run_forever()
     except KeyboardInterrupt:
         log.info("收到 Ctrl+C，已停止。")

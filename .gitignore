@@ -7,6 +7,7 @@ config.json
 groups_all.json
 
 # 第三方运行时 / 下载产物（体积大）
+napcat-node/
 snowcat_runtime/
 snowcat/.git/
 downloads/
