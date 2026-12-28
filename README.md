@@ -19,7 +19,7 @@
 
 ## 目录结构
 
-```
+```text
 qqautocheck/
 ├─ main.py                     # 定时 + 打卡 + 发送主程序
 ├─ config.json                 # 群、联系人、机器人、IMC 签到配置
@@ -50,6 +50,10 @@ qqautocheck/
 
 ## 快速开始
 
+### 第 -1 步：解压部分文件
+
+将`napcat_node/!!LARGE_FILE_ARCHIVE.7z`中的两个文件移至`/napcat-node`下
+
 ### 第 0 步：安装 Python 依赖
 
 ```powershell
@@ -77,7 +81,7 @@ OneBot HTTP `127.0.0.1:3000` 才会就绪，`main.py` 会自动连上。之后�
 
 `main.py` 启动时如果连不上 OneBot，会每 5 秒重试，**一直重试到成功**，实时日志里会看到：
 
-```
+```log
 OneBot 连接失败（第 1 次）... 5 秒后重试…
 OneBot 连接成功：zyc2024（61992011），继续执行
 ```
@@ -88,7 +92,7 @@ OneBot 连接成功：zyc2024（61992011），继续执行
 
 NapCat 控制台出现下面这种错误，**不是脚本连不上 OneBot**：
 
-```
+```log
 Timeout: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg
 ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet: {"result": 0, "errMsg": ""}
 ```

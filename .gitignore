@@ -4,10 +4,11 @@ __pycache__/
 *.pyc
 .qqcheck.lock
 config.json
+config2.json
 groups_all.json
 
 # 第三方运行时 / 下载产物（体积大）
-napcat-node/
+# napcat-node/
 snowcat_runtime/
 snowcat/.git/
 downloads/
@@ -22,3 +23,7 @@ napcat/config/napcat.json
 napcat/config/quick_login.txt
 snowcat_runtime/Files/config/onebot11_*.json
 snowcat_runtime/Files/config/webui.json
+
+napcat-node/qqdata/*
+napcat-node/wrapper.node
+napcat-node/node.exe
