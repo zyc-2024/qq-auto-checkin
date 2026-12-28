@@ -9,7 +9,7 @@ groups_all.json
 
 # 第三方运行时 / 下载产物（体积大）
 # napcat-node/
-snowcat_runtime/
+snowcat_runtime/*
 snowcat/.git/
 downloads/
 llbot/
@@ -27,3 +27,8 @@ snowcat_runtime/Files/config/webui.json
 napcat-node/qqdata/*
 napcat-node/wrapper.node
 napcat-node/node.exe
+napcat-node/napcat/config/onebot11_*.json
+napcat-node/napcat/config/webui.json
+napcat-node/napcat/config/napcat.json
+napcat-node/napcat/config/quick_login.txt
+napcat-node/napcat/cache/*
