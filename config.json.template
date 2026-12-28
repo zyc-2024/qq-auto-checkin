@@ -1,0 +1,52 @@
+{
+  "onebot": {
+    "api_base": "http://127.0.0.1:3000",
+    "access_token": "",
+    "timeout_seconds": 5,
+    "connect_retry_seconds": 5
+  },
+  "groups": [
+    {
+      "group_id": 12345678,
+      "name": "请输入文本"
+    }
+  ],
+  "contacts": [
+    {
+      "user_id": 12345678,
+      "name": "请输入文本"
+    }
+  ],
+  "bots": [
+    {
+      "user_id": 3889001246,
+      "name": "幽幽子",
+      "messages": [
+        "/早安",
+        "/今日猪猪",
+        "/今日运势",
+        "/晚安"
+      ]
+    }
+  ],
+  "imc_sign": null,
+  "flow": null,
+  "schedule": {
+    "time": "00:00:00",
+    "native_sign": true,
+    "messages": [
+      "早",
+      "泡"
+    ],
+    "message_interval_seconds": 0.5,
+    "retry_times": 2,
+    "retry_interval_seconds": 0.5
+  },
+  "logging": {
+    "directory": "logs",
+    "level": "INFO",
+    "keep_days": 30,
+    "heartbeat_seconds": 1,
+    "sound_notify": true
+  }
+}
