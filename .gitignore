@@ -17,18 +17,12 @@ llbot/
 # napcat/
 
 # 旧 NapCat 账号配置（含 token）
-napcat/config/onebot11_*.json
-napcat/config/webui.json
-napcat/config/napcat.json
-napcat/config/quick_login.txt
+napcat/config
 snowcat_runtime/Files/config/onebot11_*.json
 snowcat_runtime/Files/config/webui.json
 
-napcat-node/qqdata/*
+napcat-node/qqdata
 napcat-node/wrapper.node
 napcat-node/node.exe
-napcat-node/napcat/config/onebot11_*.json
-napcat-node/napcat/config/webui.json
-napcat-node/napcat/config/napcat.json
-napcat-node/napcat/config/quick_login.txt
-napcat-node/napcat/cache/*
+napcat-node/napcat/config
+napcat-node/napcat/cache
