@@ -2,8 +2,8 @@
   "onebot": {
     "api_base": "http://127.0.0.1:3000",
     "access_token": "",
-    "timeout_seconds": 5,
-    "connect_retry_seconds": 5
+    "timeout_seconds": 20,
+    "connect_retry_seconds": 3
   },
   "groups": [
     {
